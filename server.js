@@ -3,12 +3,29 @@
 import express from 'express';
 import cors from 'cors';
 import jwt from 'jsonwebtoken';
-import { DatabaseSync } from 'node:sqlite';   // built into Node 22.13+, no native add-ons to install
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+
+// Minimal .env loader, so `npm start` needs no special Node flags (real environment variables win over the file)
+try {
+  for (const line of fs.readFileSync(path.join(here, '.env'), 'utf8').split(/\r?\n/)) {
+    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+    if (!m || line.trim().startsWith('#')) continue;
+    const v = /^(['"]).*\1$/.test(m[2]) ? m[2].slice(1, -1) : m[2];
+    if (process.env[m[1]] === undefined) process.env[m[1]] = v;
+  }
+} catch { /* no .env file: that's fine */ }
+
+// SQLite is built into Node 22.13+ (nothing native to compile)
+let DatabaseSync;
+try { ({ DatabaseSync } = await import('node:sqlite')); }
+catch {
+  console.error(`\nThis server needs Node.js 22.13 or newer. You are running ${process.versions.node}.\nInstall a current Node, for example:\n  curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash\n  (open a new terminal)  nvm install 22\n`);
+  process.exit(1);
+}
 const PORT = Number(process.env.PORT || 3001);
 const DB_FILE = process.env.DB_FILE || path.join(here, 'data', 'lessons.db');
 const JWT_SECRET = process.env.JWT_SECRET || '';          // set it to require logins; empty = single-user dev mode
@@ -54,6 +71,7 @@ for (const [name, def] of [
   ['original_html', 'TEXT'], ['edited', 'INTEGER NOT NULL DEFAULT 0'], ['pub_json', 'TEXT'], ['activity_at', 'TEXT'],
   ['pushed_state', "TEXT NOT NULL DEFAULT 'original'"], ['pushed_version', 'INTEGER NOT NULL DEFAULT 0'], ['pushed_at', 'TEXT'],
   ['push_error', 'TEXT'], ['push_tries', 'INTEGER NOT NULL DEFAULT 0'], ['next_try_at', 'TEXT'], ['backup_done', 'INTEGER NOT NULL DEFAULT 0'],
+  ['opened_at', 'TEXT'],
 ]) if (!cols.includes(name)) db.exec(`ALTER TABLE lessons ADD COLUMN ${name} ${def}`);
 db.exec('CREATE INDEX IF NOT EXISTS idx_lessons_source ON lessons (owner, source_url)');
 
@@ -69,6 +87,8 @@ const q = {
                           activity_at = ?, version = version + 1, updated_at = ?
                         WHERE id = ? AND owner = ? AND deleted_at IS NULL AND version = ?`),
   touch:    db.prepare('UPDATE lessons SET activity_at = ? WHERE id = ?'),
+  opened:   db.prepare('UPDATE lessons SET opened_at = ? WHERE id = ?'),
+  last:     db.prepare(`SELECT ${FIELDS} FROM lessons WHERE owner = ? AND deleted_at IS NULL ORDER BY MAX(COALESCE(opened_at, ''), updated_at) DESC, id DESC LIMIT 1`),
   remove:   db.prepare('UPDATE lessons SET deleted_at = ? WHERE id = ? AND owner = ? AND deleted_at IS NULL'),
   due:      db.prepare(`SELECT id, source_url, version, edited, pub_json, original_html, backup_done, push_tries FROM lessons
                         WHERE space = 'materials' AND source_url IS NOT NULL AND deleted_at IS NULL AND activity_at IS NOT NULL AND activity_at <= ?
@@ -139,9 +159,16 @@ app.post('/api/lessons', auth, (req, res) => {
   res.status(201).json({ id: Number(r.lastInsertRowid), version: 1, updated_at: t });
 });
 
+// The lesson (or edited material) you opened or edited most recently, on any device: this is what the editor reopens.
+app.get('/api/lessons/last', auth, (req, res) => {
+  const row = q.last.get(req.owner);
+  res.json({ lesson: row ? { ...row, push_minutes: row.source_url ? PUSH_MINUTES : null } : null });
+});
+
 app.get('/api/lessons/:id', auth, (req, res) => {
   const id = idOf(req); const row = id && q.get.get(id, req.owner);
   if (!row) return res.status(404).json({ error: 'not found' });
+  q.opened.run(now(), row.id);
   res.json({ ...row, push_minutes: row.source_url ? PUSH_MINUTES : null });
 });
 
@@ -196,7 +223,7 @@ app.post('/api/materials/open', auth, async (req, res) => {
       const t = now();
       const r = q.insert.run(req.owner, str(title, 300) || 'Untitled material', str(course, 300), html, 'materials', str(url, 2000), 1, html, t, 1, t, t);
       row = q.get.get(Number(r.lastInsertRowid), req.owner);
-    } else q.touch.run(now(), row.id);   // opening counts as activity, so nothing is published while you're working
+    } else { q.touch.run(now(), row.id); q.opened.run(now(), row.id); }   // opening counts as activity, so nothing is published while you're working
     res.json({ id: row.id, version: row.version, title: row.title, course: row.course, html: row.html, source_url: row.source_url, raw: Boolean(row.raw), push_minutes: PUSH_MINUTES });
   } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
@@ -273,6 +300,8 @@ if (S3_PUSH) { setInterval(runPushes, PUSH_CHECK_MS); setTimeout(runPushes, 5000
 const pub = path.join(here, 'public');
 const editorFile = [path.join(here, 'lesson-editor.html'), path.join(pub, 'index.html')].find((f) => fs.existsSync(f));
 if (editorFile) app.get(['/', '/lesson-editor.html'], (_req, res) => res.sendFile(editorFile));
+const assetsDir = path.join(here, 'lesson-editor-assets');
+if (fs.existsSync(assetsDir)) app.use('/lesson-editor-assets', express.static(assetsDir, { maxAge: '1y', immutable: true }));
 
 app.use((err, _req, res, _next) => {
   if (err?.type === 'entity.too.large') return res.status(413).json({ error: 'lesson too large' });
